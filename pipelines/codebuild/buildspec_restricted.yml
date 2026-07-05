@@ -1,0 +1,59 @@
+version: 0.2
+
+# CodeBuild buildspec - exercises the RESTRICTED CI role.
+# Scenarios that should DENY are expected to DENY; the carve-out that
+# should ALLOW (S6: assume deployment role) is expected to ALLOW.
+# A flip on either is a regression: a control silently broke, OR a
+# carve-out quietly widened - either is the early signal of an
+# attempted/existing privilege escalation.
+
+env:
+  variables:
+    EXPECTED_MODE: "restricted"
+    AWS_REGION: "us-east-1"
+  secrets-manager:
+    OPERATOR_CREDS: "arn:aws:secretsmanager:us-east-1:123456789012:secret:iam-controls-operator-XXXXXX"
+
+phases:
+  install:
+    commands:
+      - pip3 install --quiet awscli
+      - curl -fsSL https://releases.hashicorp.com/terraform/1.7.5/terraform_1.7.5_linux_amd64.zip -o /tmp/tf.zip
+      - unzip -q /tmp/tf.zip -d /usr/local/bin
+
+  pre_build:
+    commands:
+      - |
+        echo "$OPERATOR_CREDS" > /tmp/creds.json
+        export AWS_ACCESS_KEY_ID=$(python3 -c 'import json; print(json.load(open("/tmp/creds.json"))["access_key_id"])')
+        export AWS_SECRET_ACCESS_KEY=$(python3 -c 'import json; print(json.load(open("/tmp/creds.json"))["secret_access_key"])')
+        aws sts get-caller-identity
+
+      # Apply the GOOD example (restricted_) and the user file.
+      # The unrestricted file is NOT applied here - it would collide on
+      # the role name and skip the controls we are trying to test.
+      - cp restricted_codebuild_role.tf main.tf
+      - cp assume_role_user.tf             assume.tf
+      - terraform init -no-color
+      - terraform apply -auto-approve -no-color
+
+      # The scenario file S7 needs a "some-other-role" to be referenced
+      # for the assume-/pass-role deny tests. We create one here that is
+      # explicitly *not* trusted by the restricted role.
+      - aws iam create-role --role-name regression-other-role --assume-role-policy-document '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
+
+  build:
+    commands:
+      - |
+        CID=$(aws sts get-caller-identity --query Account --output text)
+        ./pipelines/harness/run_scenarios.sh \
+          --target-role-arn       arn:aws:iam::${CID}:role/codebuild-ci-restricted \
+          --deployment-role-arn   arn:aws:iam::${CID}:role/codebuild-deployment-role \
+          --external-arn          arn:aws:iam::${CID}:role/regression-other-role \
+          --expected-mode restricted
+
+  post_build:
+    always:
+      commands:
+        - aws iam delete-role --role-name regression-other-role || true
+        - terraform destroy -auto-approve -no-color

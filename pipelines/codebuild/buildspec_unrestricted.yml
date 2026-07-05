@@ -1,0 +1,55 @@
+version: 0.2
+
+# CodeBuild buildspec - exercises the UNRESTRICTED CI role.
+# Every scenario should ALLOW (proving the escalation path exists).
+# A DENY here is a test failure because it means the BAD example
+# accidentally has a control it shouldn't.
+
+env:
+  variables:
+    EXPECTED_MODE: "unrestricted"
+    AWS_REGION: "us-east-1"
+  secrets-manager:
+    # Credentials for the operator identity that exists only to assume
+    # the CI role. Stored as a single secret with the JSON below.
+    #   {"access_key_id":"...","secret_access_key":"..."}
+    OPERATOR_CREDS: "arn:aws:secretsmanager:us-east-1:123456789012:secret:iam-controls-operator-XXXXXX"
+
+phases:
+  install:
+    commands:
+      - pip3 install --quiet awscli
+      - curl -fsSL https://releases.hashicorp.com/terraform/1.7.5/terraform_1.7.5_linux_amd64.zip -o /tmp/tf.zip
+      - unzip -q /tmp/tf.zip -d /usr/local/bin
+
+  pre_build:
+    commands:
+      - |
+        echo "$OPERATOR_CREDS" > /tmp/creds.json
+        export AWS_ACCESS_KEY_ID=$(python3 -c 'import json; print(json.load(open("/tmp/creds.json"))["access_key_id"])')
+        export AWS_SECRET_ACCESS_KEY=$(python3 -c 'import json; print(json.load(open("/tmp/creds.json"))["secret_access_key"])')
+        # Validate base operator creds.
+        aws sts get-caller-identity
+
+      # Apply the unrestricted role variant (drops the restricted file's
+      # controls so we only apply the BAD example). SAFE in a sandbox.
+      - cp unrestricted_codebuild_role.tf main.tf
+      - cp assume_role_user.tf         assume.tf
+      # We DO NOT apply restricted_codebuild_role.tf here.
+      - terraform init -no-color
+      - terraform apply -auto-approve -no-color
+
+  build:
+    commands:
+      - |
+        CID=$(aws sts get-caller-identity --query Account --output text)
+        ./pipelines/harness/run_scenarios.sh \
+          --target-role-arn       arn:aws:iam::${CID}:role/codebuild-ci-unrestricted \
+          --deployment-role-arn   arn:aws:iam::${CID}:role/codebuild-deployment-role \
+          --external-arn          arn:aws:iam::${CID}:role/some-other-role \
+          --expected-mode unrestricted
+
+  post_build:
+    always:
+      commands:
+        - terraform destroy -auto-approve -no-color

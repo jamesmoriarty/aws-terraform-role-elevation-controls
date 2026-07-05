@@ -1,0 +1,59 @@
+name: Unrestricted CI role regression
+
+# Demonstrates that the BAD example actually lets every escalation
+# vector through. A green pipeline here means: yes, the unrestricted role
+# allows itself to be modified, admin attached, new roles created,
+# arbitrary roles assumed, PassRole to Lambda, and ABAC-tag-escalation.
+# That is the negative control for the restricted pipeline below.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # 02:00 UTC daily - catch silent account-policy drift.
+    - cron: "0 2 * * *"
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  unrestricted:
+    runs-on: ubuntu-latest
+    env:
+      AWS_REGION: us-east-1
+      EXPECTED_MODE: unrestricted
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::123456789012:role/gha-iam-controls-operator
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.7.5
+
+      - name: Apply unrestricted example (BAD) in sandbox
+        run: |
+          cp unrestricted_codebuild_role.tf main.tf
+          cp assume_role_user.tf             assume.tf
+          terraform init
+          terraform apply -auto-approve
+
+      - name: Run IAM regression harness against unrestricted role
+        run: |
+          CID=$(aws sts get-caller-identity --query Account --output text)
+          ./pipelines/harness/run_scenarios.sh \
+            --target-role-arn       arn:aws:iam::${CID}:role/codebuild-ci-unrestricted \
+            --deployment-role-arn   arn:aws:iam::${CID}:role/codebuild-deployment-role \
+            --external-arn          arn:aws:iam::${CID}:role/some-other-role \
+            --expected-mode unrestricted
+
+      - name: Teardown
+        if: always()
+        run: terraform destroy -auto-approve
